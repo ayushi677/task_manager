@@ -2,7 +2,291 @@ from flask import Flask, redirect, url_for, render_template, request
 import sqlite3, calendar
 from datetime import date, datetime, timedelta
 
-def insert_task(title, assignedTo, createdBy, details, due_date, duration):
+
+# ------------------------
+# Natural-language task parsing (quick add)
+#
+# Pure-Python, offline, rule-based extraction of title / assignee /
+# creator / due date / duration / priority from a free-text sentence.
+# No external API calls, no API key required.
+# ------------------------
+
+import re
+from datetime import date, datetime, timedelta
+
+WEEKDAYS = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6
+}
+
+MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9, "oct": 10,
+    "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12
+}
+
+
+def _cut(text, spans):
+    """Remove a list of (start, end) spans from text, highest start first."""
+    spans = sorted(spans, key=lambda s: s[0], reverse=True)
+    for s, e in spans:
+        text = text[:s] + " " + text[e:]
+    return text
+
+
+def _extend_left(text, start, phrases):
+    """
+    If `text[:start]` ends with one of the filler phrases (e.g. "by", "takes about"),
+    push the span's start back to the beginning of that phrase, so the whole
+    lead-in gets removed from the title along with the value itself.
+    """
+    phrases = sorted(phrases, key=len, reverse=True)
+    pattern = r"(?:" + "|".join(re.escape(p) for p in phrases) + r")\s*$"
+    m = re.search(pattern, text[:start], re.I)
+    if m:
+        return m.start()
+    return start
+
+
+DATE_TRIGGERS = ["due by", "due on", "due", "by", "on", "before"]
+DURATION_TRIGGERS = [
+    "should take about", "should take around", "should take",
+    "takes about", "takes around", "takes", "take about", "take",
+    "lasts about", "lasts", "lasting", "about", "around", "roughly", "for"
+]
+
+
+def _extract_due_date(text, today=None):
+    today = today or date.today()
+
+    def done(due_date, span):
+        start = _extend_left(text, span[0], DATE_TRIGGERS)
+        return due_date, [(start, span[1])]
+
+    # "in N days" / "in N weeks"
+    m = re.search(r"\bin\s+(\d+)\s+(day|days|week|weeks)\b", text, re.I)
+    if m:
+        n = int(m.group(1))
+        unit = m.group(2).lower()
+        delta = timedelta(days=n) if unit.startswith("day") else timedelta(weeks=n)
+        return done((today + delta).strftime("%Y-%m-%d"), m.span())
+
+    # "today"
+    m = re.search(r"\btoday\b", text, re.I)
+    if m:
+        return done(today.strftime("%Y-%m-%d"), m.span())
+
+    # "tomorrow"
+    m = re.search(r"\btomorrow\b", text, re.I)
+    if m:
+        return done((today + timedelta(days=1)).strftime("%Y-%m-%d"), m.span())
+
+    # weekday names, optionally preceded by "next"
+    wd_pattern = "|".join(WEEKDAYS.keys())
+    m = re.search(r"\b(next\s+)?(" + wd_pattern + r")\b", text, re.I)
+    if m:
+        is_next = bool(m.group(1))
+        target_wd = WEEKDAYS[m.group(2).lower()]
+        today_wd = today.weekday()
+        days_ahead = (target_wd - today_wd) % 7
+        if is_next and days_ahead == 0:
+            days_ahead = 7
+        return done((today + timedelta(days=days_ahead)).strftime("%Y-%m-%d"), m.span())
+
+    # explicit numeric date: MM/DD or MM/DD/YYYY or MM-DD-YYYY
+    m = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", text)
+    if m:
+        month, day = int(m.group(1)), int(m.group(2))
+        year = m.group(3)
+        try:
+            if year:
+                year = int(year)
+                if year < 100:
+                    year += 2000
+            else:
+                year = today.year
+            candidate = date(year, month, day)
+            if not m.group(3) and candidate < today:
+                candidate = date(year + 1, month, day)
+            return done(candidate.strftime("%Y-%m-%d"), m.span())
+        except ValueError:
+            pass
+
+    # month name + day: "Dec 25", "December 25th", "25 Dec"
+    month_pattern = "|".join(MONTHS.keys())
+    m = re.search(
+        r"\b(" + month_pattern + r")\.?\s+(\d{1,2})(st|nd|rd|th)?(?:,?\s+(\d{4}))?\b",
+        text, re.I
+    )
+    if m:
+        month = MONTHS[m.group(1).lower()]
+        day = int(m.group(2))
+        year = int(m.group(4)) if m.group(4) else today.year
+        try:
+            candidate = date(year, month, day)
+            if not m.group(4) and candidate < today:
+                candidate = date(year + 1, month, day)
+            return done(candidate.strftime("%Y-%m-%d"), m.span())
+        except ValueError:
+            pass
+
+    m = re.search(
+        r"\b(\d{1,2})(st|nd|rd|th)?\s+(" + month_pattern + r")\.?(?:,?\s+(\d{4}))?\b",
+        text, re.I
+    )
+    if m:
+        day = int(m.group(1))
+        month = MONTHS[m.group(3).lower()]
+        year = int(m.group(4)) if m.group(4) else today.year
+        try:
+            candidate = date(year, month, day)
+            if not m.group(4) and candidate < today:
+                candidate = date(year + 1, month, day)
+            return done(candidate.strftime("%Y-%m-%d"), m.span())
+        except ValueError:
+            pass
+
+    return "", []
+
+
+def _extract_duration(text):
+    spans = []
+    minutes = 0
+    found = False
+
+    m = re.search(r"\bhalf\s+an?\s+hour\b", text, re.I)
+    if m:
+        minutes += 30
+        spans.append(m.span())
+        found = True
+
+    m = re.search(r"\bquarter\s+(?:of\s+an?\s+)?hour\b", text, re.I)
+    if m:
+        minutes += 15
+        spans.append(m.span())
+        found = True
+
+    m = re.search(r"\ban?\s+hour\b", text, re.I)
+    if m and not found:
+        minutes += 60
+        spans.append(m.span())
+        found = True
+
+    m = re.search(r"\b(\d+(?:\.\d+)?)\s*(hours?|hrs?)\b", text, re.I)
+    if m:
+        minutes += int(float(m.group(1)) * 60)
+        spans.append(m.span())
+        found = True
+
+    m = re.search(r"\b(\d+)\s*(minutes?|mins?)\b", text, re.I)
+    if m:
+        minutes += int(m.group(1))
+        spans.append(m.span())
+        found = True
+
+    if not found:
+        return 60, []  # sensible default, matches form default
+
+    extended_spans = [
+        (_extend_left(text, s, DURATION_TRIGGERS), e) for s, e in spans
+    ]
+    return minutes, extended_spans
+
+
+def _extract_priority(text):
+    m = re.search(r"\b(low priority|low-priority|no rush|not urgent|not important|whenever)\b", text, re.I)
+    if m:
+        return "Low", [m.span()]
+
+    m = re.search(r"\b(high priority|high-priority|urgent|asap|important|critical)\b", text, re.I)
+    if m:
+        return "High", [m.span()]
+
+    return "Medium", []
+
+
+def _extract_assigned_to(text):
+    # Trigger words are matched case-insensitively via the scoped (?i:...)
+    # group, while the captured name itself stays case-sensitive — the last
+    # pattern specifically requires a capitalized name to cut down on false
+    # positives like "for the report".
+    patterns = [
+        r"\b(?i:remind)\s+([A-Za-z][\w'-]*)\s+(?i:to)\b",
+        r"\b(?i:assign(?:ed)?\s+to)\s+([A-Za-z][\w'-]*)\b",
+        r"\b(?i:ask)\s+([A-Za-z][\w'-]*)\s+(?i:to)\b",
+        r"\b(?i:tell)\s+([A-Za-z][\w'-]*)\s+(?i:to)\b",
+        r"\b(?i:for)\s+([A-Z][\w'-]*)\b",
+    ]
+    for p in patterns:
+        m = re.search(p, text)
+        if m:
+            return m.group(1), [m.span()]
+    return "", []
+
+
+def _extract_created_by(text):
+    m = re.search(r"\b(?i:from)\s+([A-Z][\w'-]*)\b", text)
+    if m:
+        return m.group(1), [m.span()]
+    return "", []
+
+
+def _clean_title(text, original):
+    # collapse leftover punctuation/whitespace
+    text = re.sub(r"\s*,\s*,\s*", ", ", text)
+    text = re.sub(r"\s{2,}", " ", text)
+    text = text.strip(" ,.-\t\n")
+
+    # drop empty comma fragments
+    parts = [p.strip() for p in text.split(",")]
+    parts = [p for p in parts if p]
+    text = ", ".join(parts)
+
+    # strip leading filler words
+    text = re.sub(r"^(please\s+|to\s+)+", "", text, flags=re.I)
+    text = text.strip(" ,.-\t\n")
+
+    if not text:
+        text = original.strip()
+
+    if text:
+        text = text[0].upper() + text[1:]
+
+    return text
+
+
+def _tidy_name(name):
+    # Cosmetic only: "john" -> "John", but leave "McKay" / "O'Neil" alone.
+    if name and name.islower():
+        return name[0].upper() + name[1:]
+    return name
+
+
+def parse_task_nl(raw_text, today=None):
+    text = raw_text.strip()
+    working = text
+
+    due_date, spans1 = _extract_due_date(working, today=today)
+    duration, spans2 = _extract_duration(working)
+    priority, spans3 = _extract_priority(working)
+    assigned_to, spans4 = _extract_assigned_to(working)
+    created_by, spans5 = _extract_created_by(working)
+
+    all_spans = spans1 + spans2 + spans3 + spans4 + spans5
+    title = _clean_title(_cut(working, all_spans), text)
+
+    return {
+        "title": title,
+        "assignedTo": _tidy_name(assigned_to),
+        "createdBy": _tidy_name(created_by),
+        "details": text,
+        "due_date": due_date,
+        "duration": duration,
+        "priority": priority,
+    }
+
+def insert_task(title, assignedTo, createdBy, details, due_date, duration, priority="Medium"):
     conn = sqlite3.connect("tasks.db")
     conn.execute("""
 CREATE TABLE IF NOT EXISTS tasks (
@@ -21,7 +305,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     scheduled INTEGER DEFAULT 0
 )
 """)
-    conn.execute("""
+    cur = conn.execute("""
 INSERT INTO tasks(
     title,
     assignedTo,
@@ -39,13 +323,15 @@ VALUES (?,?,?,?,?,?,?,?)
     assignedTo,
     createdBy,
     details,
-    "Medium",
+    priority,
     "Not started",
     due_date,
     duration
 ))
+    new_id = cur.lastrowid
     conn.commit()
     conn.close()
+    return new_id
     
 def find_tasks_indiv(name):
     conn = sqlite3.connect("tasks.db")
@@ -340,6 +626,12 @@ def optimize_schedule():
     conn = sqlite3.connect("tasks.db")
     conn.row_factory = sqlite3.Row
 
+    # The events table is normally created lazily, the first time an event
+    # is added via create_event(). If no event has ever been created, it
+    # won't exist yet, and the query below would fail -- so make sure it's
+    # there before we read from it.
+    conn.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, title, date, start, end, details)")
+
     unscheduled = conn.execute("""
         SELECT id, title, assignedTo, due_date, duration, priority
         FROM tasks
@@ -531,6 +823,42 @@ def createtask():
     
     insert_task(title, assignedTo, createdBy, details, due_date, duration)
     return redirect(url_for("homepage"))
+
+
+@app.route("/quickadd/", methods=["POST"])
+def quickadd_task():
+    """
+    Accepts a single free-text sentence describing a task and extracts
+    title / assignee / creator / due date / duration / priority from it
+    with parse_task_nl(), then inserts the task right away. Nothing here
+    calls out to any external service -- it's a local, offline parser.
+    """
+    data = request.get_json(silent=True) or {}
+    text = (data.get("text") or "").strip()
+
+    if text == "":
+        return {"success": False, "error": "Please type a task description."}, 400
+
+    parsed = parse_task_nl(text)
+
+    if parsed["title"].strip() == "":
+        return {
+            "success": False,
+            "error": "Couldn't make out a task from that -- try rephrasing."
+        }, 400
+
+    new_id = insert_task(
+        parsed["title"],
+        parsed["assignedTo"],
+        parsed["createdBy"],
+        parsed["details"],
+        parsed["due_date"],
+        parsed["duration"],
+        priority=parsed["priority"]
+    )
+
+    parsed["id"] = new_id
+    return {"success": True, "task": parsed}, 200
 
 
 @app.route("/update_status/", methods=["POST"])
@@ -806,7 +1134,6 @@ def schedule_task():
     conn.close()
 
     return {"success": True}, 200
-
 @app.route("/unschedule_task/", methods=["POST"])
 def unschedule_task():
     data = request.get_json()
