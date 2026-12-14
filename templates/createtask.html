@@ -11,6 +11,34 @@
         <h1 class="todolist">To Do List</h1>
     </div>
 
+    <div class="quickadd">
+        <h2 class="titleofquickadd">Quick Add</h2>
+
+        <p class="quickadd-hint">
+            Describe the task in your own words and the key details (who it's
+            for, when it's due, how long it'll take, priority) will be pulled
+            out automatically.
+        </p>
+
+        <textarea
+            id="quickaddInput"
+            class="quickadd-field"
+            rows="3"
+            placeholder="e.g. Remind Sarah to review the budget deck by next Friday, should take about an hour, high priority"
+        ></textarea>
+
+        <div id="quickaddError" class="quickadd-error" style="display:none;"></div>
+
+        <div id="quickaddResult" class="quickadd-result" style="display:none;">
+            <p class="quickadd-result-title">Added ✓</p>
+            <ul id="quickaddSummary" class="quickadd-summary"></ul>
+        </div>
+
+        <div id="quickaddButtonRow">
+            <button type="button" id="quickaddBtn" class="search">Add Task</button>
+        </div>
+    </div>
+
     <form class="createtodo" method="POST">
         <h2 class="titleoftodo">Create To-Do</h2>
 
@@ -64,5 +92,87 @@
 		</div>
 
     </form>
+
+    <script>
+
+        const quickaddBtn = document.getElementById("quickaddBtn");
+        const quickaddInput = document.getElementById("quickaddInput");
+        const quickaddError = document.getElementById("quickaddError");
+        const quickaddResult = document.getElementById("quickaddResult");
+        const quickaddSummary = document.getElementById("quickaddSummary");
+
+        function escapeHtml(str) {
+            const div = document.createElement("div");
+            div.textContent = str == null ? "" : String(str);
+            return div.innerHTML;
+        }
+
+        quickaddBtn.addEventListener("click", async function () {
+
+            const text = quickaddInput.value.trim();
+
+            quickaddError.style.display = "none";
+            quickaddResult.style.display = "none";
+
+            if (text === "") {
+                quickaddError.textContent = "Type something first.";
+                quickaddError.style.display = "block";
+                return;
+            }
+
+            quickaddBtn.disabled = true;
+            quickaddBtn.textContent = "Adding...";
+
+            try {
+                const response = await fetch("/quickadd/", {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({ text })
+                });
+
+                const data = await response.json().catch(() => ({}));
+
+                if (!response.ok || !data.success) {
+                    quickaddError.textContent =
+                        data.error || "Couldn't add that task. Try rephrasing.";
+                    quickaddError.style.display = "block";
+                    return;
+                }
+
+                const task = data.task;
+
+                quickaddSummary.innerHTML = "";
+
+                const rows = [
+                    ["Title", task.title],
+                    ["Assigned to", task.assignedTo || "(not set)"],
+                    ["Created by", task.createdBy || "(not set)"],
+                    ["Due", task.due_date || "(not set)"],
+                    ["Duration", task.duration + " min"],
+                    ["Priority", task.priority]
+                ];
+
+                rows.forEach(([label, value]) => {
+                    const li = document.createElement("li");
+                    li.innerHTML =
+                        "<strong>" + escapeHtml(label) + ":</strong> " + escapeHtml(value);
+                    quickaddSummary.appendChild(li);
+                });
+
+                quickaddResult.style.display = "block";
+                quickaddInput.value = "";
+
+            } catch (err) {
+                quickaddError.textContent = "Something went wrong talking to the server.";
+                quickaddError.style.display = "block";
+            } finally {
+                quickaddBtn.disabled = false;
+                quickaddBtn.textContent = "Add Task";
+            }
+        });
+
+    </script>
 
 </body>
